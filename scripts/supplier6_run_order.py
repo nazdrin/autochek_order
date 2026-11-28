@@ -3164,98 +3164,20 @@ async def step5_fill_delivery_np_pickup(page, order_payload: dict | None = None)
     if not await _step5_select_delivery_np_pickup(page):
         return _step5_fail("DELIVERY_TYPE_NOT_SELECTED", details={"expected": "Самовивіз з Нової пошти"})
 
-    delivery = _extract_delivery_values(order_payload)
-    if not delivery["region"]:
-        return _step5_fail("NP_REGION_MISSING", details={"delivery": delivery})
-    if not delivery["city"]:
-        return _step5_fail("NP_CITY_MISSING", details={"delivery": delivery})
-    if not delivery["warehouse_query"]:
-        return _step5_fail("NP_WAREHOUSE_QUERY_MISSING", details={"delivery": delivery})
+    from proteinplus_delivery import destination, select_destination, verify_destination
 
-    city_snapshot_before = await _sumo_options_snapshot(page, "selectCity")
-
-    region_query = delivery["region"]
-    region_matcher = lambda txt: region_query in _norm_area_region(txt)  # noqa: E731
-    ok_region, selected_region, region_meta = await _sumo_choose_option(
-        page,
-        select_id="selectRegion",
-        query=region_query,
-        matcher=region_matcher,
-        reason_not_found="NP_REGION_NOT_FOUND",
-    )
-    if not ok_region:
-        return _step5_fail("NP_REGION_NOT_FOUND", details=region_meta)
-    print(f"[SUP6] selected region: {selected_region}")
-
-    if not await _sumo_wait_enabled(page, "selectCity", SUP6_TIMEOUT_MS):
-        return _step5_fail("NP_CITY_FIELD_DISABLED", details={"after_region": selected_region})
-    await _sumo_wait_options_reload(page, "selectCity", city_snapshot_before, min(SUP6_TIMEOUT_MS, 6000))
-    ok_city, selected_city, city_meta, city_err_reason = await _step5_select_city_with_district(
-        page,
-        city_query=delivery["city"],
-        district_raw=delivery.get("district") or "",
-        region_raw=delivery.get("region") or "",
-        city_type_raw=delivery.get("city_type") or "",
-    )
-    if not ok_city:
-        if city_err_reason == "NP_CITY_QUERY_NOT_TYPED":
-            return _step5_fail("NP_CITY_QUERY_NOT_TYPED", details=city_meta)
-        if city_err_reason == "CITY_AMBIGUOUS":
-            return _step5_fail("CITY_AMBIGUOUS", details=city_meta)
-        return _step5_fail("NP_CITY_NOT_FOUND", details=city_meta)
-    print(f"[SUP6] selected city => {selected_city}")
-
-    if not await _sumo_wait_enabled(page, "selectWarehouses", SUP6_TIMEOUT_MS):
-        return _step5_fail("NP_WAREHOUSE_FIELD_DISABLED", details={"after_city": selected_city})
-    if delivery["warehouse_mode"] == "terminal":
-        warehouse_matcher = _build_terminal_option_matcher(delivery["warehouse_query"])
-        warehouse_reason = "NP_TERMINAL_NOT_FOUND"
-    else:
-        warehouse_matcher = _build_branch_option_matcher(delivery["branch_kind"], delivery["warehouse_query"])
-        warehouse_reason = "NP_WAREHOUSE_NOT_FOUND"
-
-    ok_wh, selected_wh, wh_meta = await _sumo_choose_option(
-        page,
-        select_id="selectWarehouses",
-        query=delivery["warehouse_query"],
-        matcher=warehouse_matcher,
-        reason_not_found=warehouse_reason,
-    )
-    if not ok_wh:
-        return _step5_fail(warehouse_reason, details=wh_meta)
-    print(f"[SUP6] selected warehouse: {selected_wh}")
-
-    if not await _step5_select_delivery_payer_receiver(page):
-        return _step5_fail("DELIVERY_PAYER_NOT_SELECTED", details={"expected": "Одержувач"})
-
-    final_region = await _sumo_selected_text(page, "selectRegion")
-    final_city = await _sumo_selected_text(page, "selectCity")
-    final_wh = await _sumo_selected_text(page, "selectWarehouses")
-    if (not final_region) or _is_default_placeholder_text(final_region):
-        return _step5_fail("NP_REGION_EMPTY_AFTER_SELECT", details={"selected_region": final_region})
-    if (not final_city) or _is_default_placeholder_text(final_city):
-        return _step5_fail("NP_CITY_EMPTY_AFTER_SELECT", details={"selected_city": final_city})
-    if (not final_wh) or _is_default_placeholder_text(final_wh):
-        return _step5_fail("NP_WAREHOUSE_EMPTY_AFTER_SELECT", details={"selected_warehouse": final_wh})
-
-    if not await _step5_select_delivery_np_pickup(page):
-        return _step5_fail("DELIVERY_TYPE_VERIFY_FAILED")
-    if not await _step5_select_delivery_payer_receiver(page):
-        return _step5_fail("DELIVERY_PAYER_VERIFY_FAILED")
-
-    return {
-        "ok": True,
-        "step": "step5_fill_delivery_np_pickup",
-        "details": {
-            "region": final_region,
-            "city": final_city,
-            "warehouse": final_wh,
-            "payer": "Одержувач",
-            "warehouse_mode": delivery["warehouse_mode"],
-            "warehouse_query": delivery["warehouse_query"],
-            "city_selection": city_meta,
-        },
-    }
+    try:
+        address = destination(order_payload or {})
+        selected = await select_destination(page, address)
+        if not await _step5_select_delivery_payer_receiver(page):
+            return _step5_fail("DELIVERY_PAYER_NOT_SELECTED")
+        await verify_destination(page, selected)
+        page.proteinplus_destination = selected
+    except ValueError as exc:
+        return _step5_fail("NP_DESTINATION_MISMATCH", details={"reason": str(exc)})
+    return {"ok": True, "step": "step5_fill_delivery_np_pickup",
+            "details": {"region": selected["selectRegion"][1], "city": selected["selectCity"][1],
+                        "warehouse": selected["selectWarehouses"][1], "payer": "Одержувач"}}
 
 
 def _step6_fail(reason: str, details: dict | None = None) -> dict:
@@ -4155,6 +4077,11 @@ async def step7_submit_order(page, order_payload: dict | None = None, pricing_de
         submit_btn = await _step7_get_submit_button(page)
         if submit_btn is None:
             return _step7_fail("SUBMIT_BUTTON_NOT_FOUND")
+        from proteinplus_delivery import verify_destination
+        try:
+            await verify_destination(page, getattr(page, "proteinplus_destination", None))
+        except ValueError as exc:
+            return _step7_fail("NP_DESTINATION_MISMATCH", {"reason": str(exc)})
         start_url = page.url or ""
         try:
             await submit_btn.scroll_into_view_if_needed(timeout=min(2500, SUP6_TIMEOUT_MS))
@@ -4241,17 +4168,14 @@ async def step7_submit_order(page, order_payload: dict | None = None, pricing_de
         return _step7_fail("SUBMIT_BUTTON_NOT_FOUND")
 
     start_url = page.url or ""
-    clicked = False
-    for attempt in (1, 2):
-        try:
-            await submit_btn.scroll_into_view_if_needed(timeout=min(2500, SUP6_TIMEOUT_MS))
-            print("[SUP6] clicking submit => Підтвердити")
-            await submit_btn.click(timeout=min(5000, SUP6_TIMEOUT_MS), force=(attempt == 2))
-            clicked = True
-            break
-        except Exception:
-            await page.wait_for_timeout(220)
-    if not clicked:
+    from proteinplus_delivery import verify_destination
+    try:
+        await verify_destination(page, getattr(page, "proteinplus_destination", None))
+    except ValueError as exc:
+        return _step7_fail("NP_DESTINATION_MISMATCH", {"reason": str(exc)})
+    try:
+        await submit_btn.click(timeout=min(5000, SUP6_TIMEOUT_MS))
+    except Exception:
         return _step7_fail("SUBMIT_CLICK_FAILED")
 
     outcome, meta = await _step7_wait_submit_outcome(page, start_url)
